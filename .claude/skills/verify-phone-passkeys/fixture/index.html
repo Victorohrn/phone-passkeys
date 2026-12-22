@@ -1,0 +1,96 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Phone Passkeys verification fixture</title>
+  <style>
+    body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; max-width: 760px; }
+    button { margin: 0 6px 8px 0; padding: 6px 12px; }
+    pre { background: #8881; padding: 8px; white-space: pre-wrap; word-break: break-all; }
+  </style>
+</head>
+<body>
+  <!-- Verification scaffolding for the verify-phone-passkeys skill. Not part of
+       the product. It plays the role of a relying-party site: each button calls
+       the real navigator.credentials API exactly as a site would, and writes
+       how the promise settled into the matching <pre>. -->
+  <h1>Phone Passkeys verification fixture</h1>
+  <p>Origin: <code id="origin"></code>. Every button calls the WebAuthn API the way a site does.</p>
+
+  <button id="get" type="button">Sign in (get)</button>
+  <button id="create" type="button">Register (create)</button>
+  <button id="conditional" type="button">Conditional get (autofill)</button>
+  <button id="abort" type="button">Abort pending requests</button>
+  <button id="probe" type="button">Probe capabilities</button>
+
+  <h2>get</h2><pre id="get-result" data-state="idle">idle</pre>
+  <h2>create</h2><pre id="create-result" data-state="idle">idle</pre>
+  <h2>conditional</h2><pre id="conditional-result" data-state="idle">idle</pre>
+  <h2>capabilities</h2><pre id="probe-result" data-state="idle">idle</pre>
+
+  <script>
+    'use strict';
+    document.getElementById('origin').textContent = location.origin;
+    const controllers = new Set();
+    const challenge = () => crypto.getRandomValues(new Uint8Array(32));
+
+    function show(kind, state, detail) {
+      const el = document.getElementById(kind + '-result');
+      el.dataset.state = state;
+      el.textContent = JSON.stringify(Object.assign({ state }, detail), null, 2);
+    }
+
+    function run(kind, call) {
+      const ac = new AbortController();
+      controllers.add(ac);
+      show(kind, 'pending', {});
+      let p;
+      try { p = call(ac.signal); } catch (e) { p = Promise.reject(e); }
+      p.then((cred) => {
+        show(kind, 'resolved', {
+          type: cred && cred.type,
+          id: cred && cred.id,
+          authenticatorAttachment: cred && cred.authenticatorAttachment,
+          isPublicKeyCredential: cred instanceof PublicKeyCredential,
+          json: cred && typeof cred.toJSON === 'function' ? cred.toJSON() : null,
+        });
+      }, (e) => {
+        show(kind, 'rejected', { name: e && e.name, message: e && e.message });
+      }).finally(() => controllers.delete(ac));
+    }
+
+    document.getElementById('get').addEventListener('click', () => run('get', (signal) =>
+      navigator.credentials.get({ signal, publicKey: { challenge: challenge(), timeout: 120000, userVerification: 'preferred' } })));
+
+    document.getElementById('create').addEventListener('click', () => run('create', (signal) =>
+      navigator.credentials.create({ signal, publicKey: {
+        rp: { name: 'Phone Passkeys fixture' },
+        user: { id: new TextEncoder().encode('fixture-user'), name: 'fixture-user', displayName: 'Fixture user' },
+        challenge: challenge(),
+        pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }],
+        timeout: 120000,
+        authenticatorSelection: { residentKey: 'preferred', userVerification: 'preferred' },
+        attestation: 'none',
+      } })));
+
+    document.getElementById('conditional').addEventListener('click', () => run('conditional', (signal) =>
+      navigator.credentials.get({ signal, mediation: 'conditional', publicKey: { challenge: challenge() } })));
+
+    document.getElementById('abort').addEventListener('click', () => {
+      for (const ac of controllers) ac.abort();
+    });
+
+    document.getElementById('probe').addEventListener('click', async () => {
+      show('probe', 'pending', {});
+      try {
+        const uvpaa = await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+        const caps = typeof PublicKeyCredential.getClientCapabilities === 'function'
+          ? await PublicKeyCredential.getClientCapabilities() : null;
+        show('probe', 'resolved', { isUserVerifyingPlatformAuthenticatorAvailable: uvpaa, clientCapabilities: caps });
+      } catch (e) {
+        show('probe', 'rejected', { name: e && e.name, message: e && e.message });
+      }
+    });
+  </script>
+</body>
+</html>

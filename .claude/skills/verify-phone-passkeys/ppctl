@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""ppctl: launch and drive an isolated Firefox/Zen with the Phone Passkeys
+extension and native host, for verification. Standard library only.
+
+It talks to the browser over Marionette (the protocol geckodriver uses), so
+no geckodriver, selenium or web-ext is needed.
+
+  ppctl launch [--no-host] [--browser BIN] [--headed]
+  ppctl doctor
+  ppctl windows
+  ppctl open page|setup|popup|URL
+  ppctl click --in TARGET SELECTOR
+  ppctl text --in TARGET SELECTOR
+  ppctl wait --in TARGET SELECTOR [--text SUBSTR] [--gone] [--timeout S]
+  ppctl wait-window TARGET [--gone] [--timeout S]
+  ppctl key --in TARGET KEY            (Escape, Enter, Tab)
+  ppctl eval --in TARGET 'return document.title'
+  ppctl close --in TARGET              (close the window, like its X button)
+  ppctl screenshot --in TARGET NAME    -> evidence/NAME.png
+  ppctl snapshot --in TARGET NAME      -> evidence/NAME.json
+  ppctl decode-qr NAME                 -> decodes evidence/NAME.png with zbarimg
+  ppctl host-log
+  ppctl host-procs                     (pids of host processes this instance's browser started)
+  ppctl cleanup
+
+TARGET is page (the fixture), dialog, setup, popup, or url:SUBSTRING.
+PPV_NAME names the instance (default "default"); everything lives under
+/tmp/verify-phone-passkeys/$PPV_NAME/{instance,evidence}.
+"""
+import argparse
+import base64
+import json
+import os
+import pathlib
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+SKILL = pathlib.Path(__file__).resolve().parent
+REPO = SKILL.parents[2]
+EXT_DIR = REPO / "extension"
+HOST_BIN = REPO / "host" / "target" / "release" / "phone-passkeys-host"
+EXT_ID = "phone-passkeys@zen-extensions.local"
+HOST_NAME = "phone_passkeys_host"
+
+NAME = os.environ.get("PPV_NAME", "default")
+RUN = pathlib.Path("/tmp/verify-phone-passkeys") / NAME
+INSTANCE = RUN / "instance"
+EVIDENCE = RUN / "evidence"
+STATE = INSTANCE / "state.json"
+HOME = INSTANCE / "home"
+PROFILE = INSTANCE / "profile"
+HOST_LOG = HOME / ".cache" / "phone-passkeys" / "host.log"
+
+ELEMENT_KEY = "element-6066-11e4-a52e-4f735466cecf"
+KEYS = {"Escape": "\ue00c", "Enter": "\ue007", "Tab": "\ue004"}
+
+USER_JS = """
+user_pref("marionette.port", 0);
+user_pref("browser.shell.checkDefaultBrowser", false);
+user_pref("browser.aboutwelcome.enabled", false);
+user_pref("browser.startup.homepage_override.mstone", "ignore");
+user_pref("startup.homepage_welcome_url", "about:blank");
+user_pref("startup.homepage_welcome_url.additional", "");
+user_pref("browser.startup.page", 0);
+user_pref("datareporting.policy.dataSubmissionEnabled", false);
+user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
+user_pref("app.update.auto", false);
+user_pref("app.update.enabled", false);
+user_pref("browser.sessionstore.resume_from_crash", false);
+"""
+
+
+def die(msg, code=1):
+    print(f"ppctl: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+# ------------------------------------------------------------------ marionette
+
+class MarionetteError(Exception):
+    pass
+
+
+class Marionette:
+    def __init__(self, port, timeout=60):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.buf = b""
+        self.msg_id = 0
+        self._recv()  # hello
+        self.cmd("WebDriver:NewSession", capabilities={"alwaysMatch": {"unhandledPromptBehavior": "ignore"}})
+
+    def _recv(self):
+        while b":" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise MarionetteError("browser closed the Marionette connection")
+            self.buf += chunk
+        head, rest = self.buf.split(b":", 1)
+        n = int(head)
+        while len(rest) < n:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise MarionetteError("browser closed the Marionette connection")
+            rest += chunk
+        self.buf = rest[n:]
+        return json.loads(rest[:n])
+
+    def cmd(self, name, **params):
+        self.msg_id += 1
+        data = json.dumps([0, self.msg_id, name, params]).encode()
+        self.sock.sendall(str(len(data)).encode() + b":" + data)
+        while True:
+            msg = self._recv()
+            if isinstance(msg, list) and len(msg) == 4 and msg[1] == self.msg_id:
+                break
+        if msg[2]:
+            raise MarionetteError(f"{name}: {msg[2].get('error')}: {msg[2].get('message')}")
+        res = msg[3]
+        if isinstance(res, dict) and set(res.keys()) == {"value"}:
+            return res["value"]
+        return res
+
+    def close(self):
+        try:
+            self.cmd("WebDriver:DeleteSession")
+        except Exception:
+            pass
+        self.sock.close()
+
+    # helpers
+    def handles(self):
+        return self.cmd("WebDriver:GetWindowHandles")
+
+    def windows(self):
+        out = []
+        for h in self.handles():
+            try:
+                self.cmd("WebDriver:SwitchToWindow", handle=h, focus=False)
+                out.append({"handle": h, "url": self.cmd("WebDriver:GetCurrentURL"), "title": self.cmd("WebDriver:GetTitle")})
+            except MarionetteError:
+                continue  # window went away while listing
+        return out
+
+    def script(self, js, args=None):
+        return self.cmd("WebDriver:ExecuteScript", script=js, args=args or [])
+
+    def find(self, selector):
+        el = self.cmd("WebDriver:FindElement", using="css selector", value=selector)
+        return el[ELEMENT_KEY]
+
+
+# ----------------------------------------------------------------------- state
+
+def load_state():
+    if not STATE.is_file():
+        die(f"no instance named '{NAME}' (expected {STATE}). Run: ppctl launch")
+    return json.loads(STATE.read_text())
+
+
+def connect(state=None):
+    state = state or load_state()
+    try:
+        return Marionette(state["marionette_port"])
+    except OSError as e:
+        die(f"cannot reach the browser on Marionette port {state['marionette_port']} ({e}). Run: ppctl doctor")
+
+
+def target_matcher(state, target):
+    base = f"moz-extension://{state['ext_uuid']}/"
+    if target == "page":
+        return lambda u: u.startswith(state["fixture_url"])
+    if target in ("dialog", "setup", "popup"):
+        return lambda u: u.startswith(base + target + ".html")
+    if target.startswith("url:"):
+        return lambda u: target[4:] in u
+    die(f"unknown target '{target}' (use page, dialog, setup, popup or url:SUBSTRING)")
+
+
+def find_window(m, state, target):
+    match = target_matcher(state, target)
+    hits = [w for w in m.windows() if match(w["url"])]
+    return hits[-1] if hits else None
+
+
+def switch(m, state, target):
+    w = find_window(m, state, target)
+    if not w:
+        die(f"no open window matches target '{target}'. Run: ppctl windows", 3)
+    m.cmd("WebDriver:SwitchToWindow", handle=w["handle"], focus=True)
+    return w
+
+
+def record(action, **fields):
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    entry = {"t": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "action": action, **fields}
+    with open(EVIDENCE / "transcript.jsonl", "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def cmdline(pid):
+    try:
+        return pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+
+
+def newest_mtime(root, suffixes=None):
+    newest = 0.0
+    for p in root.rglob("*"):
+        if p.is_file() and (suffixes is None or p.suffix in suffixes):
+            newest = max(newest, p.stat().st_mtime)
+    return newest
+
+
+def ping_host():
+    """Speaks the native messaging protocol to the built host: ping -> pong."""
+    proc = subprocess.Popen([str(HOST_BIN)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        data = json.dumps({"type": "ping"}).encode()
+        out, _ = proc.communicate(struct.pack("@I", len(data)) + data, timeout=20)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return None
+    if len(out) < 4:
+        return None
+    (n,) = struct.unpack("@I", out[:4])
+    return json.loads(out[4:4 + n])
+
+
+# -------------------------------------------------------------------- commands
+
+def cmd_serve(args):
+    """Internal: serves the fixture page on 127.0.0.1 (started by launch)."""
+    root = str(SKILL / "fixture")
+
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, directory=root, **kw)
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    pathlib.Path(args.port_file).write_text(str(srv.server_address[1]))
+    srv.serve_forever()
+
+
+def cmd_launch(args):
+    if STATE.is_file():
+        st = json.loads(STATE.read_text())
+        if alive(st.get("browser_pid", -1)):
+            die(f"instance '{NAME}' is already running (pid {st['browser_pid']}). Run ppctl cleanup first, or set PPV_NAME for a second instance.")
+    browser = shutil.which(args.browser)
+    if not browser:
+        die(f"browser binary '{args.browser}' not found")
+
+    if not args.no_host:
+        print("==> building the native host (cargo build --release)")
+        subprocess.run(["cargo", "build", "--release", "--manifest-path", str(REPO / "host" / "Cargo.toml")], check=True)
+
+    if INSTANCE.exists():
+        shutil.rmtree(INSTANCE)
+    PROFILE.mkdir(parents=True)
+    EVIDENCE.mkdir(parents=True, exist_ok=True)
+    (PROFILE / "user.js").write_text(USER_JS)
+
+    # Private HOME: the browser reads native messaging manifests from here, and
+    # the host writes its debug log here, so the user's real ~/.mozilla and
+    # ~/.cache/phone-passkeys are never touched.
+    (HOME / ".mozilla").mkdir(parents=True)
+    (HOME / ".config" / "phone-passkeys").mkdir(parents=True)
+    (HOME / ".config" / "phone-passkeys" / "debug").touch()  # host debug log on
+    if not args.no_host:
+        manifest = {
+            "name": HOST_NAME,
+            "description": "Phone Passkeys native host (verification instance)",
+            "path": str(HOST_BIN),
+            "type": "stdio",
+            "allowed_extensions": [EXT_ID],
+        }
+        nm = HOME / ".mozilla" / "native-messaging-hosts"
+        nm.mkdir(parents=True)
+        (nm / f"{HOST_NAME}.json").write_text(json.dumps(manifest, indent=2))
+
+    env = dict(os.environ, HOME=str(HOME), XDG_CONFIG_HOME=str(HOME / ".config"),
+               XDG_CACHE_HOME=str(HOME / ".cache"), XDG_DATA_HOME=str(HOME / ".local" / "share"),
+               PHONE_PASSKEYS_LOG="debug", MOZ_CRASHREPORTER_DISABLE="1",
+               MOZ_REMOTE_ALLOW_SYSTEM_ACCESS="1")  # lets Marionette read moz-extension:// pages
+
+    port_file = INSTANCE / "fixture.port"
+    fixture = subprocess.Popen([sys.executable, str(pathlib.Path(__file__).resolve()), "_serve", str(port_file)],
+                               start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    browser_cmd = [browser, "--marionette", "--no-remote", "--new-instance", "-profile", str(PROFILE)]
+    if not args.headed:
+        browser_cmd.append("--headless")
+    log = open(INSTANCE / "browser.log", "wb")
+    proc = subprocess.Popen(browser_cmd, env=env, stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+
+    state = {
+        "name": NAME, "browser": browser, "browser_pid": proc.pid, "fixture_pid": fixture.pid,
+        "host_installed": not args.no_host, "headed": bool(args.headed), "launched_at": time.time(),
+        "ext_dir": str(EXT_DIR), "host_bin": str(HOST_BIN),
+    }
+    STATE.write_text(json.dumps(state, indent=2))  # written early so cleanup can always kill what we started
+
+    def fail(msg):
+        print(f"ppctl: launch failed: {msg}\n       browser log: {INSTANCE / 'browser.log'}\n       run `ppctl cleanup` before retrying", file=sys.stderr)
+        sys.exit(1)
+
+    active_port = PROFILE / "MarionetteActivePort"
+    deadline = time.time() + 60
+    while time.time() < deadline and not (active_port.is_file() and active_port.read_text().strip() and port_file.is_file()):
+        if proc.poll() is not None:
+            fail(f"the browser exited with code {proc.returncode}")
+        time.sleep(0.2)
+    if not active_port.is_file():
+        fail("the browser never opened a Marionette port")
+    state["marionette_port"] = int(active_port.read_text().strip())
+    state["fixture_port"] = int(port_file.read_text())
+    state["fixture_url"] = f"http://localhost:{state['fixture_port']}/"
+    STATE.write_text(json.dumps(state, indent=2))
+
+    m = None
+    deadline = time.time() + 60
+    while m is None:
+        try:
+            m = Marionette(state["marionette_port"])
+        except (OSError, MarionetteError) as e:
+            if time.time() > deadline:
+                fail(f"Marionette did not accept a session: {e}")
+            time.sleep(0.5)
+
+    addon_id = m.cmd("Addon:Install", path=str(EXT_DIR), temporary=True)
+    if addon_id != EXT_ID:
+        fail(f"installed add-on id is {addon_id}, expected {EXT_ID}")
+
+    # Ready = the extension's own first-run setup tab opened and finished its host check.
+    uuid = None
+    status = None
+    deadline = time.time() + 30
+    while time.time() < deadline:
+        for w in m.windows():
+            if w["url"].startswith("moz-extension://") and w["url"].endswith("/setup.html"):
+                uuid = w["url"].split("/")[2]
+                m.cmd("WebDriver:SwitchToWindow", handle=w["handle"], focus=False)
+                status = m.script("return document.getElementById('status').textContent")
+        if uuid and status and not status.startswith("Checking"):
+            break
+        time.sleep(0.3)
+    else:
+        fail(f"the extension's setup tab did not become ready (uuid={uuid}, status={status!r})")
+    m.close()
+
+    state["ext_uuid"] = uuid
+    state["ext_version"] = json.loads((EXT_DIR / "manifest.json").read_text())["version"]
+    state["launched_at"] = time.time()
+    STATE.write_text(json.dumps(state, indent=2))
+    record("launch", browser=browser, host_installed=state["host_installed"], setup_status=status)
+    print(f"READY instance={NAME} browser_pid={proc.pid} marionette={state['marionette_port']}")
+    print(f"      fixture={state['fixture_url']} extension=moz-extension://{uuid}/")
+    print(f"      setup page says: {status}")
+    print(f"      evidence dir: {EVIDENCE}")
+
+
+def cmd_doctor(args):
+    problems = []
+    notes = []
+
+    def check(ok, label, fix=None):
+        print(f"[{'ok' if ok else 'FAIL'}] {label}")
+        if not ok:
+            problems.append(fix or label)
+
+    if not STATE.is_file():
+        print(f"[FAIL] no instance '{NAME}' ({STATE} missing). Run: ppctl launch")
+        sys.exit(1)
+    st = json.loads(STATE.read_text())
+    pid = st.get("browser_pid", -1)
+    check(alive(pid) and str(PROFILE) in cmdline(pid), f"browser pid {pid} is alive and runs our profile {PROFILE}", "browser is gone: ppctl cleanup && ppctl launch")
+    check(alive(st.get("fixture_pid", -1)), f"fixture server pid {st.get('fixture_pid')} is alive ({st.get('fixture_url')})", "fixture server is gone: ppctl cleanup && ppctl launch")
+
+    m = None
+    if "marionette_port" in st and alive(pid):
+        try:
+            m = Marionette(st["marionette_port"], timeout=15)
+        except (OSError, MarionetteError) as e:
+            notes.append(str(e))
+    check(m is not None, f"Marionette answers on port {st.get('marionette_port')}", "Marionette unreachable: ppctl cleanup && ppctl launch")
+    if m:
+        m.cmd("Marionette:SetContext", value="chrome")
+        info = m.script(
+            "const p = WebExtensionPolicy.getByID(arguments[0]);"
+            "return p ? {uuid: p.mozExtensionHostname, version: p.extension ? p.extension.version : null,"
+            " root: p.extension && p.extension.rootURI ? p.extension.rootURI.spec : null} : null;", [EXT_ID])
+        m.cmd("Marionette:SetContext", value="content")
+        check(bool(info), f"extension {EXT_ID} is loaded", "extension not loaded: ppctl cleanup && ppctl launch")
+        if info:
+            manifest_version = json.loads((EXT_DIR / "manifest.json").read_text())["version"]
+            check(info["version"] == manifest_version, f"loaded extension version {info['version']} matches extension/manifest.json ({manifest_version})", "version mismatch: relaunch")
+            check(info["root"] == EXT_DIR.as_uri() + "/", f"extension is loaded from this checkout ({info['root']})", "extension loaded from elsewhere: relaunch")
+            check(info["uuid"] == st.get("ext_uuid"), f"extension origin is moz-extension://{info['uuid']}/")
+        wins = m.windows()
+        print(f"       {len(wins)} window(s)/tab(s) open: " + ", ".join(w["url"] for w in wins))
+        m.close()
+
+    ext_newest = newest_mtime(EXT_DIR)
+    check(ext_newest <= st.get("launched_at", 0), "extension sources are unchanged since launch (background.js is loaded once)", "extension edited after launch: ppctl cleanup && ppctl launch")
+
+    if st.get("host_installed"):
+        nm = HOME / ".mozilla" / "native-messaging-hosts" / f"{HOST_NAME}.json"
+        ok = nm.is_file() and json.loads(nm.read_text()).get("path") == str(HOST_BIN)
+        check(ok, f"native messaging manifest in the instance HOME points at {HOST_BIN}", "manifest missing: relaunch")
+        check(HOST_BIN.is_file(), "host binary exists", "host binary missing: relaunch (launch builds it)")
+        if HOST_BIN.is_file():
+            src_newest = max(newest_mtime(REPO / "host" / "src"), (REPO / "host" / "Cargo.toml").stat().st_mtime)
+            check(HOST_BIN.stat().st_mtime >= src_newest, "host binary is newer than host/src (not stale)", "host sources edited after build: ppctl cleanup && ppctl launch")
+            pong = ping_host()
+            check(bool(pong) and pong.get("type") == "pong", f"host answers ping: {json.dumps(pong)}", "host does not answer ping")
+            if pong:
+                check(bool(pong.get("bluetooth")), "Bluetooth adapter is available (required for the QR ceremony)", "no Bluetooth: `bluetoothctl power on`; without it every request ends in NotSupportedError")
+    else:
+        print("[ok] launched with --no-host: the host is deliberately NOT registered (missing-host journeys only)")
+
+    for n in notes:
+        print(f"       note: {n}")
+    if problems:
+        print("\nNOT worth driving. Fix:")
+        for p in problems:
+            print(f"  - {p}")
+        sys.exit(1)
+    print("\nOK: this instance is worth driving.")
+
+
+def cmd_windows(args):
+    st = load_state()
+    m = connect(st)
+    wins = m.windows()
+    m.close()
+    for w in wins:
+        kind = next((t for t in ("page", "dialog", "setup", "popup") if target_matcher(st, t)(w["url"])), "-")
+        print(f"{kind:7} {w['url']}  [{w['title']}]")
+
+
+def cmd_open(args):
+    st = load_state()
+    what = args.what
+    base = f"moz-extension://{st['ext_uuid']}/"
+    url = {"page": st["fixture_url"], "setup": base + "setup.html", "popup": base + "popup.html"}.get(what, what)
+    target = what if what in ("page", "setup", "popup") else "url:" + url
+    m = connect(st)
+    w = find_window(m, st, target)
+    if w:
+        m.cmd("WebDriver:SwitchToWindow", handle=w["handle"], focus=True)
+    else:
+        new = m.cmd("WebDriver:NewWindow", type="tab", focus=True)
+        m.cmd("WebDriver:SwitchToWindow", handle=new["handle"], focus=True)
+    m.cmd("WebDriver:Navigate", url=url)
+    title = m.cmd("WebDriver:GetTitle")
+    m.close()
+    record("open", target=what, url=url, title=title)
+    print(f"opened {url} [{title}]")
+
+
+def cmd_click(args):
+    st = load_state()
+    m = connect(st)
+    w = switch(m, st, args.target)
+    try:
+        el = m.find(args.selector)
+        label = m.script("return (arguments[0].textContent || arguments[0].value || '').trim()", [{ELEMENT_KEY: el}])
+        m.cmd("WebDriver:ElementClick", id=el)
+    except MarionetteError as e:
+        die(str(e), 3)
+    finally:
+        m.close()
+    record("click", target=args.target, url=w["url"], selector=args.selector, label=label)
+    print(f"clicked {args.selector} ({label!r}) in {args.target}")
+
+
+def cmd_text(args):
+    st = load_state()
+    m = connect(st)
+    w = switch(m, st, args.target)
+    try:
+        text = m.script("const e = document.querySelector(arguments[0]); return e ? e.textContent : null", [args.selector])
+    finally:
+        m.close()
+    if text is None:
+        die(f"no element matches {args.selector} in {args.target}", 3)
+    record("text", target=args.target, url=w["url"], selector=args.selector, text=text)
+    print(text)
+
+
+def cmd_wait(args):
+    st = load_state()
+    m = connect(st)
+    deadline = time.time() + args.timeout
+    last = None
+    js = ("const e = document.querySelector(arguments[0]);"
+          "if (!e) return null;"
+          "const cs = getComputedStyle(e);"
+          "return {text: e.textContent, visible: !e.hidden && cs.display !== 'none' && cs.visibility !== 'hidden'};")
+    try:
+        while True:
+            w = find_window(m, st, args.target)
+            last = None
+            if w:
+                m.cmd("WebDriver:SwitchToWindow", handle=w["handle"], focus=False)
+                try:
+                    last = m.script(js, [args.selector])
+                except MarionetteError:
+                    last = None
+            present = bool(last) and last["visible"] and (args.text is None or args.text in last["text"])
+            if present != args.gone:
+                break
+            if time.time() > deadline:
+                want = "gone" if args.gone else ("visible" + (f" with text {args.text!r}" if args.text else ""))
+                record("wait-timeout", target=args.target, selector=args.selector, want=want, last=last)
+                die(f"timeout after {args.timeout}s waiting for {args.selector} in {args.target} to be {want}; last seen: {json.dumps(last)}", 4)
+            time.sleep(0.25)
+    finally:
+        m.close()
+    record("wait", target=args.target, selector=args.selector, text=args.text, gone=args.gone, seen=last)
+    print("gone" if args.gone else last["text"])
+
+
+def cmd_wait_window(args):
+    st = load_state()
+    m = connect(st)
+    deadline = time.time() + args.timeout
+    try:
+        while True:
+            w = find_window(m, st, args.target)
+            if bool(w) != args.gone:
+                break
+            if time.time() > deadline:
+                record("wait-window-timeout", target=args.target, gone=args.gone)
+                die(f"timeout after {args.timeout}s waiting for window '{args.target}' to {'close' if args.gone else 'open'}", 4)
+            time.sleep(0.25)
+    finally:
+        m.close()
+    record("wait-window", target=args.target, gone=args.gone, url=w["url"] if w else None)
+    print("closed" if args.gone else w["url"])
+
+
+def cmd_key(args):
+    if args.key not in KEYS:
+        die(f"unknown key '{args.key}' (known: {', '.join(KEYS)})")
+    st = load_state()
+    m = connect(st)
+    w = switch(m, st, args.target)
+    try:
+        m.cmd("WebDriver:PerformActions", actions=[{"type": "key", "id": "kbd", "actions": [
+            {"type": "keyDown", "value": KEYS[args.key]}, {"type": "keyUp", "value": KEYS[args.key]}]}])
+    except MarionetteError as e:
+        die(str(e), 3)
+    finally:
+        m.close()
+    record("key", target=args.target, url=w["url"], key=args.key)
+    print(f"pressed {args.key} in {args.target}")
+
+
+def cmd_eval(args):
+    st = load_state()
+    m = connect(st)
+    w = switch(m, st, args.target)
+    try:
+        value = m.script(args.js)
+    except MarionetteError as e:
+        die(str(e), 3)
+    finally:
+        m.close()
+    record("eval", target=args.target, url=w["url"], js=args.js, value=value)
+    print(json.dumps(value, indent=2))
+
+
+def cmd_close(args):
+    st = load_state()
+    m = connect(st)
+    w = switch(m, st, args.target)
+    m.cmd("WebDriver:CloseWindow")
+    m.close()
+    record("close", target=args.target, url=w["url"])
+    print(f"closed {w['url']}")
+
+
+def cmd_screenshot(args):
+    st = load_state()
+    m = connect(st)
+    w = switch(m, st, args.target)
+    try:
+        png = m.cmd("WebDriver:TakeScreenshot", full=True)
+    finally:
+        m.close()
+    out = EVIDENCE / f"{args.name}.png"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(base64.b64decode(png))
+    record("screenshot", target=args.target, url=w["url"], file=str(out))
+    print(out)
+
+
+SNAPSHOT_JS = """
+const vis = (e) => { const cs = getComputedStyle(e); return !e.hidden && cs.display !== 'none' && cs.visibility !== 'hidden'; };
+return {
+  url: location.href,
+  title: document.title,
+  text: document.body.innerText,
+  buttons: [...document.querySelectorAll('button')].map((b) => ({id: b.id, label: b.textContent.trim(), disabled: b.disabled, visible: vis(b)})),
+  images: [...document.querySelectorAll('img')].map((i) => ({id: i.id, alt: i.alt, visible: vis(i), naturalWidth: i.naturalWidth, srcPrefix: i.src.slice(0, 40)})),
+  states: [...document.querySelectorAll('[data-state]')].map((e) => ({id: e.id, state: e.dataset.state, text: e.textContent})),
+};
+"""
+
+
+def cmd_snapshot(args):
+    st = load_state()
+    m = connect(st)
+    switch(m, st, args.target)
+    try:
+        snap = m.script(SNAPSHOT_JS)
+    finally:
+        m.close()
+    out = EVIDENCE / f"{args.name}.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(snap, indent=2))
+    record("snapshot", target=args.target, url=snap["url"], file=str(out))
+    print(json.dumps(snap, indent=2))
+    print(out)
+
+
+def cmd_decode_qr(args):
+    png = EVIDENCE / f"{args.name}.png"
+    if not png.is_file():
+        die(f"{png} does not exist (take it with: ppctl screenshot --in dialog {args.name})")
+    if not shutil.which("zbarimg"):
+        die("zbarimg is not installed (package zbar); skip this proof and say so")
+    res = subprocess.run(["zbarimg", "--quiet", "--raw", str(png)], capture_output=True, text=True)
+    decoded = res.stdout.strip()
+    record("decode-qr", file=str(png), decoded=decoded, exit=res.returncode)
+    if not decoded.startswith("FIDO:/"):
+        die(f"the screenshot does not contain a FIDO:/ QR code (zbarimg exit {res.returncode}, output {decoded!r})", 5)
+    print(decoded)
+
+
+def cmd_host_log(args):
+    load_state()
+    if not HOST_LOG.is_file():
+        die(f"{HOST_LOG} does not exist yet: the browser has not started the host in this instance", 3)
+    print(HOST_LOG.read_text(errors="replace")[-args.bytes:])
+
+
+def cmd_host_procs(args):
+    """Host processes started by THIS instance's browser (matched by binary and the instance HOME)."""
+    load_state()
+    found = []
+    for d in pathlib.Path("/proc").iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if os.readlink(d / "exe").split(" (deleted)")[0] != str(HOST_BIN):
+                continue
+            if f"HOME={HOME}".encode() not in (d / "environ").read_bytes().split(b"\0"):
+                continue
+        except OSError:
+            continue
+        found.append(int(d.name))
+    record("host-procs", pids=found)
+    print(json.dumps(found))
+
+
+def kill_group(pid, what):
+    if not pid or not alive(pid):
+        return
+    try:
+        os.killpg(pid, signal.SIGTERM)
+    except OSError:
+        return
+    for _ in range(50):
+        if not alive(pid):
+            break
+        time.sleep(0.1)
+    else:
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    print(f"stopped {what} (process group {pid})")
+
+
+def cmd_cleanup(args):
+    if STATE.is_file():
+        st = json.loads(STATE.read_text())
+        # Only the process groups this instance started (recorded in state.json).
+        if str(PROFILE) in cmdline(st.get("browser_pid", -1)):
+            kill_group(st["browser_pid"], "browser")
+        if "_serve" in cmdline(st.get("fixture_pid", -1)):
+            kill_group(st["fixture_pid"], "fixture server")
+    if INSTANCE.exists():
+        logs = EVIDENCE / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        for src, name in ((HOST_LOG, "host.log"), (INSTANCE / "browser.log", "browser.log")):
+            if src.is_file():
+                shutil.copy2(src, logs / name)
+        record("cleanup")
+        shutil.rmtree(INSTANCE, ignore_errors=True)
+        print(f"removed {INSTANCE}")
+    else:
+        print(f"nothing to clean for instance '{NAME}'")
+    if EVIDENCE.exists():
+        print(f"evidence kept in {EVIDENCE}:")
+        for p in sorted(EVIDENCE.rglob("*")):
+            if p.is_file():
+                print(f"  {p.relative_to(EVIDENCE)}  ({p.stat().st_size} bytes)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="ppctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p = sub.add_parser("launch"); p.set_defaults(fn=cmd_launch)
+    p.add_argument("--no-host", action="store_true", help="do not register the native host (missing-host journeys)")
+    p.add_argument("--browser", default=os.environ.get("PPV_BROWSER", "firefox"), help="firefox (default) or zen-browser")
+    p.add_argument("--headed", action="store_true", help="show the browser window (needed for a real phone scan by a human)")
+    sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
+    sub.add_parser("windows").set_defaults(fn=cmd_windows)
+    p = sub.add_parser("open"); p.set_defaults(fn=cmd_open); p.add_argument("what")
+    for name, fn in (("click", cmd_click), ("text", cmd_text)):
+        p = sub.add_parser(name); p.set_defaults(fn=fn)
+        p.add_argument("--in", dest="target", required=True); p.add_argument("selector")
+    p = sub.add_parser("wait"); p.set_defaults(fn=cmd_wait)
+    p.add_argument("--in", dest="target", required=True); p.add_argument("selector")
+    p.add_argument("--text"); p.add_argument("--gone", action="store_true"); p.add_argument("--timeout", type=float, default=15)
+    p = sub.add_parser("wait-window"); p.set_defaults(fn=cmd_wait_window)
+    p.add_argument("target"); p.add_argument("--gone", action="store_true"); p.add_argument("--timeout", type=float, default=15)
+    p = sub.add_parser("key"); p.set_defaults(fn=cmd_key)
+    p.add_argument("--in", dest="target", required=True); p.add_argument("key")
+    p = sub.add_parser("eval"); p.set_defaults(fn=cmd_eval)
+    p.add_argument("--in", dest="target", required=True); p.add_argument("js")
+    p = sub.add_parser("close"); p.set_defaults(fn=cmd_close); p.add_argument("--in", dest="target", required=True)
+    for name, fn in (("screenshot", cmd_screenshot), ("snapshot", cmd_snapshot)):
+        p = sub.add_parser(name); p.set_defaults(fn=fn)
+        p.add_argument("--in", dest="target", required=True); p.add_argument("name")
+    p = sub.add_parser("decode-qr"); p.set_defaults(fn=cmd_decode_qr); p.add_argument("name")
+    p = sub.add_parser("host-log"); p.set_defaults(fn=cmd_host_log); p.add_argument("--bytes", type=int, default=6000)
+    sub.add_parser("host-procs").set_defaults(fn=cmd_host_procs)
+    sub.add_parser("cleanup").set_defaults(fn=cmd_cleanup)
+    p = sub.add_parser("_serve"); p.set_defaults(fn=cmd_serve); p.add_argument("port_file")
+
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
