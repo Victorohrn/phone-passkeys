@@ -14,6 +14,8 @@ if not (src / "manifest.json").is_file():
 out.parent.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
     for path in sorted(src.rglob("*")):
-        if path.is_file():
-            zf.write(path, path.relative_to(src).as_posix())
+        rel = path.relative_to(src)
+        # Dotfiles are tool state (e.g. web-ext's .amo-upload-uuid), not part of the extension.
+        if path.is_file() and not any(part.startswith(".") for part in rel.parts):
+            zf.write(path, rel.as_posix())
 print(out)
