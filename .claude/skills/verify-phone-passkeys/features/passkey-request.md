@@ -44,7 +44,8 @@ Preconditions:
 ## Gotchas
 
 - The phone ceremony cannot be automated. Without a person and a phone, report `request-phone` as not verified. Do not substitute a fake credential.
-- A phone refuses to create a passkey for `localhost` on some platforms. If the human run fails for that reason, record it here and drive a public test site such as `https://webauthn.io` with `$P open https://webauthn.io` instead of the fixture.
+- An iPhone (iCloud Keychain) creates and uses a passkey for `localhost` from the fixture. Android was not tried. If a phone refuses `localhost`, record it here and drive a public test site such as `https://webauthn.io` with `$P open https://webauthn.io` instead of the fixture.
+- The human run leaves a `localhost` passkey for `fixture-user` on the phone. Tell the person so they can delete it.
 - Without a Bluetooth adapter every request ends with the dialog status `No Bluetooth adapter is available…` and `NotSupportedError`. `$P doctor` reports this before you drive.
 - An error state keeps the dialog open for 7 seconds with `Cancel` relabelled `Close`. A cancel closes it at once.
 - The host process stays for about 1.5 seconds after a request ends so it can tell the phone. Check `host-procs` after 3 seconds, not immediately.

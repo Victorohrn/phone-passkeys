@@ -73,6 +73,7 @@ user_pref("toolkit.telemetry.reportingpolicy.firstRun", false);
 user_pref("app.update.auto", false);
 user_pref("app.update.enabled", false);
 user_pref("browser.sessionstore.resume_from_crash", false);
+user_pref("zen.welcome-screen.seen", true);  // Zen: a fresh profile otherwise shows onboarding over a 0x0 content area
 """
 
 
