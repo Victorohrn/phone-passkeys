@@ -64,7 +64,9 @@ could sit on "Connecting" for tens of seconds to minutes.
 
 - `src/ble.rs`: rewritten on `bluer` (already a dependency, for L2CAP): an
   LE-only discovery that reads the service data of every device added or
-  changed.
+  changed. bluer ends that discovery when the adapter stops scanning, which
+  another Bluetooth program can cause, so it is restarted instead of failing
+  the attempt and replacing a QR code that may already have been scanned.
 - `src/advertisement.rs`: `await_advertisement` uses it.
 - `Cargo.toml`: enables bluer's `bluetoothd` feature.
 

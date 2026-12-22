@@ -25,6 +25,10 @@ use uuid::Uuid;
 
 use crate::error::PxpError;
 
+/// Pause before resuming a discovery that ended early, so that an adapter that
+/// keeps stopping does not spin.
+const RESTART_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
 fn unavailable(e: bluer::Error) -> PxpError {
     warn!(?e, "Bluetooth unavailable");
     PxpError::TransportUnavailable
@@ -70,9 +74,25 @@ impl Scan {
 
     /// The next device whose service data on one of the UUIDs is new: devices
     /// BlueZ already knows come first, then ones added or changed while
-    /// scanning. `None` once the discovery ends.
+    /// scanning. `None` if the discovery ends and cannot be restarted.
     pub(crate) async fn next(&mut self) -> Option<(PeripheralProperties, Vec<u8>)> {
-        while let Some(event) = self.events.next().await {
+        loop {
+            let Some(event) = self.events.next().await else {
+                // bluer ends the stream when the adapter's `Discovering` flag
+                // drops, which also happens when another BlueZ client stops
+                // scanning. Resume: giving up would replace a QR code the
+                // user may already have scanned.
+                debug!("Discovery ended early, restarting it");
+                tokio::time::sleep(RESTART_DELAY).await;
+                match self.adapter.discover_devices_with_changes().await {
+                    Ok(events) => self.events = Box::pin(events),
+                    Err(e) => {
+                        warn!(?e, "Could not restart the discovery");
+                        return None;
+                    }
+                }
+                continue;
+            };
             let AdapterEvent::DeviceAdded(addr) = event else {
                 continue;
             };
@@ -106,6 +126,5 @@ impl Scan {
             debug!(%addr, len = data.len(), "Found service data for device");
             return Some((properties, data));
         }
-        None
     }
 }
