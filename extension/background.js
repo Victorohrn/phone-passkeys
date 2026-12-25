@@ -300,12 +300,19 @@ function onNativeMessage(req, m) {
     case 'result':
       finish(req, { credential: m.credential }, { completed: true });
       break;
-    case 'error':
-      finish(req, errorReply(m.name || 'NotAllowedError', m.message || 'The operation failed.'), {
+    case 'error': {
+      const name = m.name || 'NotAllowedError';
+      // WebAuthn does not let a page learn why, for example that the phone has
+      // no passkey for the site. The dialog still shows the reason.
+      const message = name === 'NotAllowedError'
+        ? 'The operation either timed out or was not allowed.'
+        : m.message || 'The operation failed.';
+      finish(req, errorReply(name, message), {
         linger: m.name !== 'AbortError',
         detail: m.message,
       });
       break;
+    }
     case 'log':
       log('host:', m.message);
       break;
