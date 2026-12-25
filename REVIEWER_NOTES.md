@@ -9,8 +9,9 @@ offers natively.
 
 - `page.js` (content script, `world: "MAIN"`): replaces
   `navigator.credentials.get()` / `create()` for WebAuthn (`publicKey`)
-  requests. Requests with `mediation: "conditional"` and non-WebAuthn
-  credentials are passed to the browser's own implementation untouched.
+  requests. Requests with `mediation: "conditional"` or `"silent"`, and
+  non-WebAuthn credentials, are passed to the browser's own implementation
+  untouched.
 - `bridge.js` (isolated world): relays the request to the background script.
 - `policy.js` (background and isolated world): in nested frames, the
   background applies the embedder's Permissions Policy

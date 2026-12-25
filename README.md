@@ -102,11 +102,12 @@ Then in Zen:
 
 1. A site calls `navigator.credentials.get({ publicKey })` (or `create`).
 2. `page.js` serialises the options to WebAuthn JSON and hands them to the
-   background script. Requests with `mediation: "conditional"` (autofill) and
-   non-WebAuthn credentials go to Firefox untouched. In a nested frame, the
-   embedder's Permissions Policy is applied first (`policy.js`): a cross-origin
-   iframe needs `allow="publickey-credentials-get"` (or `-create`), as it would
-   without the extension.
+   background script. Requests with `mediation: "conditional"` (autofill) or
+   `"silent"`, and non-WebAuthn credentials, go to Firefox untouched. In a
+   nested frame, the embedder's Permissions Policy is applied first
+   (`policy.js`): a cross-origin iframe needs
+   `allow="publickey-credentials-get"` (or `-create`), as it would without the
+   extension.
 3. The background script derives the origin from the frame that asked (never
    from page data), starts the host, and opens the dialog window.
 4. The host validates `rp.id` against the origin (Public Suffix List plus
