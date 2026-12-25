@@ -73,7 +73,8 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
           sent: [],
           onMessage: event(),
           onDisconnect: event(),
-          postMessage: (m) => port.sent.push(m),
+          // Firefox encodes native messages as JSON, so a BigInt throws here.
+          postMessage: (m) => port.sent.push(plain(m)),
           disconnect: () => { port.disconnected = true; },
         };
         state.natives.push(port);
@@ -263,6 +264,27 @@ await test('a second concurrent request is rejected', async () => {
   request();
   const second = request();
   assert.equal(second.replies[0].error.name, 'NotAllowedError');
+});
+
+await test('options that cannot be sent to the host fail that request only', async () => {
+  const { state, clock, request } = boot();
+  const port = request({ publicKey: { challenge: 'AQ', rpId: 'webauthn.io', timeout: 1n } });
+  assert.equal(port.replies[0]?.error.name, 'EncodingError');
+  await clock.advance(1000);
+  assert.equal(state.windows.length, 0);
+  const next = request();
+  assert.equal(next.replies.length, 0);
+  assert.equal(state.natives[1].sent[0].type, 'start');
+});
+
+await test('an rpId that is not a string is left for the host to refuse', async () => {
+  const { state, request } = boot();
+  // Survives structured clone, but cannot be converted to a string.
+  const port = request({ publicKey: { challenge: 'AQ', rpId: { toString: null, valueOf: null } } });
+  assert.equal(state.natives.length, 1);
+  state.natives[0].onMessage.fire({ type: 'error', name: 'EncodingError', message: 'invalid options' });
+  assert.equal(port.replies[0].error.name, 'EncodingError');
+  assert.equal(request().replies.length, 0);
 });
 
 await test('the watchdog ends a request whose host never answers', async () => {

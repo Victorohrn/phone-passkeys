@@ -209,7 +209,9 @@ async function startRequest(port, msg) {
   }
 
   const publicKey = msg.publicKey && typeof msg.publicKey === 'object' ? msg.publicKey : {};
-  const rpId = publicKey.rpId || (publicKey.rp && publicKey.rp.id) || new URL(origin).hostname;
+  // For the dialog and the log; the host reads the rpId from the options itself.
+  const claimedRpId = publicKey.rpId || (publicKey.rp && publicKey.rp.id);
+  const rpId = typeof claimedRpId === 'string' && claimedRpId ? claimedRpId : new URL(origin).hostname;
 
   const req = {
     id: String(msg.requestId),
@@ -272,15 +274,21 @@ async function startRequest(port, msg) {
       detail: `Native host error: ${message}. Run install.sh to (re)install the host, then restart the browser.`,
     });
   });
-  native.postMessage({
-    type: 'start',
-    id: req.id,
-    cmd: req.cmd,
-    origin,
-    topOrigin: req.topOrigin || undefined,
-    crossOrigin: crossOrigin || undefined,
-    options: publicKey,
-  });
+  try {
+    native.postMessage({
+      type: 'start',
+      id: req.id,
+      cmd: req.cmd,
+      origin,
+      topOrigin: req.topOrigin || undefined,
+      crossOrigin: crossOrigin || undefined,
+      options: publicKey,
+    });
+  } catch (e) {
+    // The page's options hold a value JSON cannot represent, such as a BigInt.
+    finish(req, errorReply('EncodingError', `The passkey options could not be encoded: ${e.message}`));
+    return;
+  }
 
   setTimeout(() => { if (!req.done) ensureDialog(req); }, DIALOG_DELAY_MS);
 }
