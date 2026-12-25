@@ -107,10 +107,10 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
   vm.runInContext(source, context);
 
   // Connects a content-script port as the given frame and starts a request.
-  function request({ url = 'https://webauthn.io/login', tabUrl = url, frameId = 0, cmd = 'get', publicKey = { challenge: 'AQ', rpId: 'webauthn.io' }, extra = {} } = {}) {
+  function request({ url = 'https://webauthn.io/login', tabUrl = url, frameId = 0, cmd = 'get', publicKey = { challenge: 'AQ', rpId: 'webauthn.io' }, extra = {}, tab = { id: 5, url: tabUrl, windowId: 1, active: true } } = {}) {
     const port = {
       name: 'phone-passkeys-request',
-      sender: { url, frameId, tab: { id: 5, url: tabUrl, windowId: 1 } },
+      sender: { url, frameId, tab },
       replies: [],
       onMessage: event(),
       onDisconnect: event(),
@@ -145,6 +145,23 @@ await test('origins the host cannot serve go to the browser', async () => {
   const port = request({ url: 'http://127.0.0.1:8080/' });
   assert.deepEqual(plain(port.replies), [{ useNative: true }]);
   assert.equal(state.natives.length, 0);
+});
+
+await test('a tab the user is not looking at is left to the browser', async () => {
+  const { state, clock, request } = boot();
+  const port = request({ tab: { id: 5, url: 'https://webauthn.io/login', windowId: 1, active: false } });
+  await clock.advance(1000);
+  assert.deepEqual(plain(port.replies), [{ useNative: true }]);
+  assert.equal(state.natives.length, 0);
+  assert.equal(state.windows.length, 0);
+  // The tab in front is served, and so is a sender that is not a tab.
+  for (const tab of [{ id: 6, url: 'https://webauthn.io/login', windowId: 1, active: true }, null]) {
+    const shown = request({ tab });
+    await clock.advance(1000);
+    assert.deepEqual(plain(shown.replies), []);
+    shown.onMessage.fire({ type: 'cancel' });
+  }
+  assert.equal(state.windows.length, 2);
 });
 
 await test('an allowed cross-origin iframe runs with its top origin', async () => {
