@@ -247,7 +247,7 @@
     return hostAvailablePromise;
   }
 
-  function requestViaPhone(cmd, options, thisArg) {
+  async function requestViaPhone(cmd, options, thisArg) {
     const publicKey = toJsonOptions(options.publicKey);
     // WebIDL makes `timeout` an unsigned long, so 60000.5, "60000" and -1 are
     // valid, but the host only parses a u32. A timeout of 0 would end the phone
