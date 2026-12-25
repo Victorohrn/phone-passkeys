@@ -79,6 +79,13 @@ await test('conditional mediation and non-WebAuthn requests pass through', async
   assert.equal(nextRequest(), undefined);
 });
 
+await test('silent mediation passes through', async () => {
+  const p = navigator.credentials.get({ publicKey: { challenge: new Uint8Array(1) }, mediation: 'silent' });
+  await tick();
+  assert.equal(nextRequest(), undefined);
+  assert.equal((await p).native, 'get');
+});
+
 await test('get(): options are serialised to WebAuthn JSON and the assertion is rebuilt', async () => {
   const challenge = new Uint8Array([1, 2, 3, 250, 251, 252]).buffer;
   const credId = new Uint8Array([9, 8, 7]);
