@@ -66,13 +66,14 @@
     return out.buffer;
   }
 
+  // Not `instanceof ArrayBuffer`: that misses buffers made in another frame.
   function isBufferSource(v) {
-    return v instanceof ArrayBuffer || ArrayBuffer.isView(v);
+    return ArrayBuffer.isView(v) || Object.prototype.toString.call(v) === '[object ArrayBuffer]';
   }
 
   function bufferSourceToBytes(v) {
-    if (v instanceof ArrayBuffer) return new Uint8Array(v);
-    return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    return new Uint8Array(v);
   }
 
   // Converts a PublicKeyCredential{Creation,Request}Options dictionary into the
