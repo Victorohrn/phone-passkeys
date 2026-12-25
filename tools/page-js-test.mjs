@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -128,6 +129,17 @@ await test('timeout is converted to an unsigned long as WebIDL does, and 0 is le
     reply(req.requestId, { useNative: true });
     await p;
   }
+});
+
+await test('an ArrayBuffer from another frame is serialised like one of this frame', async () => {
+  const challenge = vm.runInNewContext('new Uint8Array([1, 2, 3]).buffer');
+  assert.equal(challenge instanceof ArrayBuffer, false);
+  const p = navigator.credentials.get({ publicKey: { challenge } });
+  await tick();
+  const req = nextRequest();
+  assert.strictEqual(req.publicKey.challenge, b64u([1, 2, 3]));
+  reply(req.requestId, { useNative: true });
+  await p;
 });
 
 await test('create(): attestation response exposes the WebAuthn L3 accessors', async () => {
