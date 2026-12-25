@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -116,6 +117,36 @@ await test('get(): options are serialised to WebAuthn JSON and the assertion is 
   assert.deepEqual(bytesOf(cred.getClientExtensionResults().prf.results.first), [5, 5]);
   assert.deepEqual(cred.toJSON(), credential);
   assert.equal(cred.authenticatorAttachment, 'cross-platform');
+});
+
+await test('timeout is converted to an unsigned long as WebIDL does, and 0 is left out', async () => {
+  for (const [timeout, expected] of [[60000.5, 60000], ['60000', 60000], [-1, 4294967295], [0, undefined], [null, undefined], [undefined, undefined]]) {
+    const p = navigator.credentials.get({ publicKey: { challenge: new Uint8Array([1]), timeout, extensions: { other: { timeout: '5' } } } });
+    await tick();
+    const req = nextRequest();
+    assert.strictEqual(req.publicKey.timeout, expected, `timeout ${JSON.stringify(timeout)}`);
+    assert.strictEqual(req.publicKey.extensions.other.timeout, '5', 'nested keys are not touched');
+    reply(req.requestId, { useNative: true });
+    await p;
+  }
+});
+
+await test('a timeout that cannot be converted rejects the promise instead of throwing', async () => {
+  const before = nextRequest();
+  const p = navigator.credentials.get({ publicKey: { challenge: new Uint8Array([1]), timeout: 1n } });
+  await assert.rejects(p, TypeError);
+  assert.equal(nextRequest(), before, 'nothing was sent');
+});
+
+await test('an ArrayBuffer from another frame is serialised like one of this frame', async () => {
+  const challenge = vm.runInNewContext('new Uint8Array([1, 2, 3]).buffer');
+  assert.equal(challenge instanceof ArrayBuffer, false);
+  const p = navigator.credentials.get({ publicKey: { challenge } });
+  await tick();
+  const req = nextRequest();
+  assert.strictEqual(req.publicKey.challenge, b64u([1, 2, 3]));
+  reply(req.requestId, { useNative: true });
+  await p;
 });
 
 await test('create(): attestation response exposes the WebAuthn L3 accessors', async () => {
