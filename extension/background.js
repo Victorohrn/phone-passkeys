@@ -347,7 +347,8 @@ function finish(req, reply, opts = {}) {
     closeDialog(req);
   }
 
-  if (req.tabWindowId != null) {
+  // Without a dialog the page's window never lost the focus to us.
+  if (req.dialogRequested && req.tabWindowId != null) {
     browser.windows.update(req.tabWindowId, { focused: true }).catch(() => {});
   }
 }
