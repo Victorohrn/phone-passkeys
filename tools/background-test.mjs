@@ -52,7 +52,7 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
     },
   };
 
-  const state = { natives: [], windows: [], removedWindows: [], tabs: [], pings: 0 };
+  const state = { natives: [], windows: [], removedWindows: [], focusedWindows: [], tabs: [], pings: 0 };
   const onConnect = event();
   const onMessage = event();
 
@@ -95,7 +95,7 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
     windows: {
       create: async (o) => { const w = { id: 100 + state.windows.length, ...o }; state.windows.push(w); return w; },
       remove: async (id) => { state.removedWindows.push(id); },
-      update: async () => {},
+      update: async (id, o) => { if (o.focused) state.focusedWindows.push(id); },
     },
   };
 
@@ -244,6 +244,19 @@ await test('a page that goes away during the policy check starts nothing', async
   port.onDisconnect.fire();
   await flush();
   assert.equal(state.natives.length, 0);
+});
+
+await test('the page window gets the focus back only after a dialog', async () => {
+  const { state, clock, request } = boot();
+  request().onMessage.fire({ type: 'cancel' });
+  await clock.advance(1000);
+  assert.equal(state.windows.length, 0);
+  assert.deepEqual(state.focusedWindows, []);
+  const port = request();
+  await clock.advance(1000);
+  assert.equal(state.windows.length, 1);
+  port.onMessage.fire({ type: 'cancel' });
+  assert.deepEqual(state.focusedWindows, [1]);
 });
 
 await test('missing host: hand back to the browser, no dialog, setup tab once per session', async () => {
