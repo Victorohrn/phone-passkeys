@@ -36,7 +36,9 @@
   function start(requestId, cmd, publicKey) {
     // Sandboxed documents have an opaque origin; WebAuthn is not available to
     // them, so let the browser reject the request the way it normally does.
-    if (!ownOrigin()) {
+    // The same goes for insecure contexts: page.js does nothing there, but the
+    // page can post the message itself.
+    if (!window.isSecureContext || !ownOrigin()) {
       respond(requestId, { useNative: true });
       return;
     }

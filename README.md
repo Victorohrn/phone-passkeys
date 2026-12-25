@@ -135,7 +135,8 @@ the host misbehaves (no QR, no clean cancel, no clean exit).
 
 Unit tests for the host: `cargo test --manifest-path host/Cargo.toml`.
 Unit tests for the extension (Node 22): `node tools/page-js-test.mjs`,
-`node tools/policy-test.mjs`, `node tools/background-test.mjs`.
+`node tools/policy-test.mjs`, `node tools/background-test.mjs`,
+`node tools/bridge-test.mjs`.
 Tests of the vendored libwebauthn (including the largeBlob patch):
 `cargo test --lib --manifest-path host/vendor/libwebauthn/Cargo.toml`.
 
