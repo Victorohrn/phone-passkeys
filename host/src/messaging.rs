@@ -12,8 +12,9 @@ const MAX_INCOMING: usize = 64 * 1024 * 1024;
 /// Firefox rejects host -> browser messages above 1 MB.
 const MAX_OUTGOING: usize = 1024 * 1024;
 
-/// Reads framed JSON messages from stdin on a blocking thread.
-pub fn spawn_stdin_reader() -> mpsc::Receiver<Value> {
+/// Reads framed JSON messages from stdin on a blocking thread. A message that
+/// does not parse is passed on as the error, so that it can be answered.
+pub fn spawn_stdin_reader() -> mpsc::Receiver<serde_json::Result<Value>> {
     let (tx, rx) = mpsc::channel(32);
     std::thread::Builder::new()
         .name("stdin-reader".into())
@@ -34,13 +35,8 @@ pub fn spawn_stdin_reader() -> mpsc::Receiver<Value> {
                 if stdin.read_exact(&mut buf).is_err() {
                     break;
                 }
-                match serde_json::from_slice::<Value>(&buf) {
-                    Ok(v) => {
-                        if tx.blocking_send(v).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e) => warn!(%e, "ignoring malformed message"),
+                if tx.blocking_send(serde_json::from_slice(&buf)).is_err() {
+                    break;
                 }
             }
             debug!("stdin reader finished");
