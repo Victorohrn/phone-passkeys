@@ -277,6 +277,16 @@ await test('options that cannot be sent to the host fail that request only', asy
   assert.equal(state.natives[1].sent[0].type, 'start');
 });
 
+await test('an rpId that is not a string is left for the host to refuse', async () => {
+  const { state, request } = boot();
+  // Survives structured clone, but cannot be converted to a string.
+  const port = request({ publicKey: { challenge: 'AQ', rpId: { toString: null, valueOf: null } } });
+  assert.equal(state.natives.length, 1);
+  state.natives[0].onMessage.fire({ type: 'error', name: 'EncodingError', message: 'invalid options' });
+  assert.equal(port.replies[0].error.name, 'EncodingError');
+  assert.equal(request().replies.length, 0);
+});
+
 await test('the watchdog ends a request whose host never answers', async () => {
   const { state, clock, request } = boot();
   const port = request();
