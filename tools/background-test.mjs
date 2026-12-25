@@ -121,7 +121,21 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
     return port;
   }
 
-  return { state, clock, request, onMessage, flush };
+  // Connects the page of a dialog window, as dialog.js does when it loads.
+  function dialog(win = state.windows.at(-1)) {
+    const port = {
+      name: 'phone-passkeys-dialog',
+      sender: { url: win.url },
+      received: [],
+      onMessage: event(),
+      onDisconnect: event(),
+      postMessage: (m) => port.received.push(m),
+    };
+    onConnect.fire(port);
+    return port;
+  }
+
+  return { state, clock, request, dialog, onMessage, flush };
 }
 
 let passed = 0;
@@ -256,6 +270,51 @@ await test('successful ceremony: dialog opens, credential is relayed, dialog clo
   assert.deepEqual(state.removedWindows, [state.windows[0].id]);
   assert.ok(!native.sent.some((m) => m.type === 'cancel'), 'a completed request is not cancelled');
   assert.equal(native.disconnected, true);
+});
+
+await test('a window that loads after its request was aborted cannot end the next one', async () => {
+  const { state, request, dialog } = boot();
+  const first = request();
+  state.natives[0].onMessage.fire({ type: 'qr', svg: '<svg id="1"/>' });
+  first.onMessage.fire({ type: 'cancel' });
+  const second = request();
+  const late = dialog(state.windows[0]);
+  late.onDisconnect.fire();
+  assert.deepEqual(plain(second.replies), []);
+  assert.deepEqual(plain(late.received), [{ type: 'close' }]);
+
+  state.natives[1].onMessage.fire({ type: 'qr', svg: '<svg id="2"/>' });
+  assert.equal(dialog(state.windows[1]).received[0].qrSvg, '<svg id="2"/>');
+  state.natives[1].onMessage.fire({ type: 'result', credential: { id: 'abc' } });
+  assert.deepEqual(plain(second.replies), [{ credential: { id: 'abc' } }]);
+});
+
+await test('an error dialog that loads late shows its own error until it is closed', async () => {
+  const { state, clock, request, dialog } = boot();
+  request();
+  state.natives[0].onMessage.fire({ type: 'error', name: 'SecurityError', message: 'The rpId is not allowed.' });
+  const next = request();
+  const late = dialog(state.windows[0]);
+  assert.equal(late.received[0].state, 'error');
+  assert.equal(late.received[0].detail, 'The rpId is not allowed.');
+  await clock.advance(8000);
+  assert.deepEqual(state.removedWindows, [state.windows[0].id]);
+  late.onDisconnect.fire();
+  assert.deepEqual(plain(next.replies), []);
+  assert.deepEqual(plain(dialog(state.windows[0]).received), [{ type: 'close' }]);
+});
+
+await test('a second page with the address of an open dialog does not take it over', async () => {
+  const { state, request, dialog } = boot();
+  const port = request();
+  state.natives[0].onMessage.fire({ type: 'qr', svg: '<svg/>' });
+  const shown = dialog();
+  const copy = dialog();
+  copy.onDisconnect.fire();
+  assert.deepEqual(plain(port.replies), []);
+  assert.deepEqual(plain(copy.received), [{ type: 'close' }]);
+  state.natives[0].onMessage.fire({ type: 'state', state: 'connected' });
+  assert.equal(shown.received.at(-1).state, 'connected');
 });
 
 await test('a second concurrent request is rejected', async () => {
