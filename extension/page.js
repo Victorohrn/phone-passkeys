@@ -8,8 +8,9 @@
 // phone over the hybrid transport (QR code + BLE proximity + tunnel) through a
 // native messaging host, and the resulting credential comes back the same way.
 //
-// Anything we do not handle (conditional/autofill mediation, non-WebAuthn
-// credentials) is passed straight through to the browser's own implementation.
+// Anything we do not handle (conditional/autofill and silent mediation,
+// non-WebAuthn credentials) is passed straight through to the browser's own
+// implementation.
 (() => {
   'use strict';
 
@@ -305,7 +306,8 @@
   // -------------------------------------------------------------- overrides
 
   function shouldIntercept(options) {
-    return !!(options && typeof options === 'object' && options.publicKey && options.mediation !== 'conditional');
+    return !!(options && typeof options === 'object' && options.publicKey &&
+      options.mediation !== 'conditional' && options.mediation !== 'silent');
   }
 
   const wrappedGet = function get(options) {
