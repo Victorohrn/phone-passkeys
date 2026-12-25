@@ -31,7 +31,8 @@ const CONTAINER_QUERY = 'phone-passkeys:container';
 const MAX_FRAME_DEPTH = 16;
 
 let active = null;   // request currently being served
-let current = null;  // most recent request (kept so the dialog can show a final error)
+// Dialog window URL -> its request. closeDialog() removes the entry.
+const dialogs = new Map();
 let setupShownThisSession = false;
 let statusCache = null; // { at, ok, promise }
 // Request ports whose page went away or cancelled while the frame policy was
@@ -227,6 +228,7 @@ async function startRequest(port, msg) {
     requestPort: port,
     tabWindowId: sender.tab ? sender.tab.windowId : null,
     nativePort: null,
+    dialogUrl: null,
     dialogWindowId: null,
     dialogRequested: false,
     dialogClosed: false,
@@ -240,7 +242,6 @@ async function startRequest(port, msg) {
     hostResponded: false,
   };
   active = req;
-  current = req;
   log(`start ${req.cmd} for ${rpId} (${origin}${crossOrigin ? ' in ' + topOrigin : ''})`);
   req.watchdog = setTimeout(() => {
     finish(req, errorReply('NotAllowedError', 'The operation timed out.'), {
@@ -395,8 +396,10 @@ function setDialogState(req, state, detail) {
 function ensureDialog(req) {
   if (req.dialogRequested || req.dialogClosed || (req.done && !req.lingering)) return;
   req.dialogRequested = true;
+  req.dialogUrl = browser.runtime.getURL(`dialog.html#${crypto.randomUUID()}`);
+  dialogs.set(req.dialogUrl, req);
   browser.windows.create({
-    url: browser.runtime.getURL('dialog.html'),
+    url: req.dialogUrl,
     type: 'popup',
     width: DIALOG_WIDTH,
     height: DIALOG_HEIGHT,
@@ -409,14 +412,16 @@ function ensureDialog(req) {
 
 function closeDialog(req) {
   req.dialogClosed = true;
+  dialogs.delete(req.dialogUrl);
   const id = req.dialogWindowId;
   req.dialogWindowId = null;
   if (id != null) browser.windows.remove(id).catch(() => {});
 }
 
 function onDialogPort(port) {
-  const req = current;
-  if (!req) {
+  // A window can load after its request ended, while another one is running.
+  const req = dialogs.get(port.sender.url);
+  if (!req || req.dialogPort) {
     try { port.postMessage({ type: 'close' }); } catch (e) { /* ignore */ }
     return;
   }
