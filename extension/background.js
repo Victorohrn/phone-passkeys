@@ -209,7 +209,9 @@ async function startRequest(port, msg) {
   }
 
   const publicKey = msg.publicKey && typeof msg.publicKey === 'object' ? msg.publicKey : {};
-  const rpId = publicKey.rpId || (publicKey.rp && publicKey.rp.id) || new URL(origin).hostname;
+  // For the dialog and the log; the host reads the rpId from the options itself.
+  const claimedRpId = publicKey.rpId || (publicKey.rp && publicKey.rp.id);
+  const rpId = typeof claimedRpId === 'string' && claimedRpId ? claimedRpId : new URL(origin).hostname;
 
   const req = {
     id: String(msg.requestId),
