@@ -50,6 +50,7 @@ jobs:
       - run: node tools/page-js-test.mjs
       - run: node tools/policy-test.mjs
       - run: node tools/background-test.mjs
+      - run: node tools/bridge-test.mjs
       - run: bash -n install.sh sign.sh
       - run: npx --yes web-ext@10 lint --source-dir extension --no-input
       - run: python3 tools/build-xpi.py extension dist/phone-passkeys-unsigned.xpi
