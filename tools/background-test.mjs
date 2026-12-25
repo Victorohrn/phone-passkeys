@@ -122,7 +122,21 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
     return port;
   }
 
-  return { state, clock, request, onMessage, flush };
+  // Connects the page of a dialog window, as dialog.js does when it loads.
+  function dialog(win = state.windows.at(-1)) {
+    const port = {
+      name: 'phone-passkeys-dialog',
+      sender: { url: win.url },
+      received: [],
+      onMessage: event(),
+      onDisconnect: event(),
+      postMessage: (m) => port.received.push(m),
+    };
+    onConnect.fire(port);
+    return port;
+  }
+
+  return { state, clock, request, dialog, onMessage, flush };
 }
 
 let passed = 0;
@@ -272,6 +286,26 @@ await test('missing host: hand back to the browser, no dialog, setup tab once pe
   await clock.advance(1000);
   assert.deepEqual(plain(second.replies), [{ useNative: true }]);
   assert.equal(state.tabs.length, 1, 'the setup tab is not reopened');
+});
+
+await test('the dialog names the asking site until the host has accepted the rpId', async () => {
+  const { state, clock, request, dialog } = boot();
+  request({ url: 'https://login.example.com/', publicKey: { challenge: 'AQ', rpId: 'example.com' } });
+  await clock.advance(1000);
+  const win = dialog();
+  assert.equal(win.received.at(-1).rpId, 'login.example.com');
+  state.natives[0].onMessage.fire({ type: 'qr', svg: '<svg/>' });
+  assert.equal(win.received.at(-1).rpId, 'example.com');
+});
+
+await test('an rpId the host refuses is never shown as the site name', async () => {
+  const { state, clock, request, dialog } = boot();
+  request({ url: 'http://localhost:8080/', publicKey: { challenge: 'AQ', rpId: 'accounts.google.com' } });
+  await clock.advance(1000);
+  const win = dialog();
+  state.natives[0].onMessage.fire({ type: 'error', name: 'SecurityError', message: 'The rpId is not allowed.' });
+  assert.equal(win.received.at(-1).state, 'error');
+  assert.deepEqual(win.received.map((m) => m.rpId), ['localhost', 'localhost']);
 });
 
 await test('successful ceremony: dialog opens, credential is relayed, dialog closes', async () => {
