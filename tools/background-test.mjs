@@ -100,7 +100,7 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
   };
 
   const context = vm.createContext({
-    browser, console: { log() {} }, URL, Promise, queueMicrotask,
+    browser, console: { log() {} }, URL, Promise, queueMicrotask, crypto,
     setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
   });
   vm.runInContext(policySource, context);
