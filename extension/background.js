@@ -353,7 +353,9 @@ function snapshot(req) {
   return {
     type: 'update',
     cmd: req.cmd,
-    rpId: req.rpId,
+    // The page picks the rpId. The host sends a QR code only after it has
+    // checked that choice, so until then name the site that is asking.
+    rpId: req.qrSvg ? req.rpId : new URL(req.origin).hostname,
     origin: req.origin,
     state: req.state,
     detail: req.detail,
