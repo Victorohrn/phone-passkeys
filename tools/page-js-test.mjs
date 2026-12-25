@@ -131,6 +131,13 @@ await test('timeout is converted to an unsigned long as WebIDL does, and 0 is le
   }
 });
 
+await test('a timeout that cannot be converted rejects the promise instead of throwing', async () => {
+  const before = nextRequest();
+  const p = navigator.credentials.get({ publicKey: { challenge: new Uint8Array([1]), timeout: 1n } });
+  await assert.rejects(p, TypeError);
+  assert.equal(nextRequest(), before, 'nothing was sent');
+});
+
 await test('an ArrayBuffer from another frame is serialised like one of this frame', async () => {
   const challenge = vm.runInNewContext('new Uint8Array([1, 2, 3]).buffer');
   assert.equal(challenge instanceof ArrayBuffer, false);
