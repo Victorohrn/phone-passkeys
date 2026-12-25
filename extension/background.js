@@ -272,15 +272,21 @@ async function startRequest(port, msg) {
       detail: `Native host error: ${message}. Run install.sh to (re)install the host, then restart the browser.`,
     });
   });
-  native.postMessage({
-    type: 'start',
-    id: req.id,
-    cmd: req.cmd,
-    origin,
-    topOrigin: req.topOrigin || undefined,
-    crossOrigin: crossOrigin || undefined,
-    options: publicKey,
-  });
+  try {
+    native.postMessage({
+      type: 'start',
+      id: req.id,
+      cmd: req.cmd,
+      origin,
+      topOrigin: req.topOrigin || undefined,
+      crossOrigin: crossOrigin || undefined,
+      options: publicKey,
+    });
+  } catch (e) {
+    // The page's options hold a value JSON cannot represent, such as a BigInt.
+    finish(req, errorReply('EncodingError', `The passkey options could not be encoded: ${e.message}`));
+    return;
+  }
 
   setTimeout(() => { if (!req.done) ensureDialog(req); }, DIALOG_DELAY_MS);
 }
