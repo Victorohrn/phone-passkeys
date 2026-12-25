@@ -121,7 +121,21 @@ function boot({ hostInstalled = true, frames = {} } = {}) {
     return port;
   }
 
-  return { state, clock, request, onMessage, flush };
+  // Connects the page of a dialog window, as dialog.js does when it loads.
+  function dialog(win = state.windows.at(-1)) {
+    const port = {
+      name: 'phone-passkeys-dialog',
+      sender: { url: win.url },
+      received: [],
+      onMessage: event(),
+      onDisconnect: event(),
+      postMessage: (m) => port.received.push(m),
+    };
+    onConnect.fire(port);
+    return port;
+  }
+
+  return { state, clock, request, dialog, onMessage, flush };
 }
 
 let passed = 0;
@@ -276,6 +290,31 @@ await test('the watchdog ends a request whose host never answers', async () => {
   // The next request is accepted again.
   const next = request();
   assert.equal(next.replies.length, 0);
+});
+
+// Runs a request that the host ends with the given error, dialog open.
+async function failWith(name, message) {
+  const { state, request, dialog } = boot();
+  const port = request();
+  state.natives[0].onMessage.fire({ type: 'qr', svg: '<svg/>' });
+  const win = dialog();
+  state.natives[0].onMessage.fire({ type: 'error', name, message });
+  return { page: plain(port.replies), shown: win.received.at(-1).detail };
+}
+
+await test('the page is not told why the phone refused, the user is', async () => {
+  const generic = [{ error: { name: 'NotAllowedError', message: 'The operation either timed out or was not allowed.' } }];
+  for (const reason of ['Your phone has no passkey for this site.', 'The request was declined on your phone.']) {
+    const { page, shown } = await failWith('NotAllowedError', reason);
+    assert.deepEqual(page, generic);
+    assert.equal(shown, reason);
+  }
+});
+
+await test('other host errors reach the page unchanged', async () => {
+  const { page, shown } = await failWith('SecurityError', 'The rpId is not allowed.');
+  assert.deepEqual(page, [{ error: { name: 'SecurityError', message: 'The rpId is not allowed.' } }]);
+  assert.equal(shown, 'The rpId is not allowed.');
 });
 
 await test('host status is cached, and refreshed on request', async () => {
