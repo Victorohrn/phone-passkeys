@@ -16,6 +16,7 @@
 //!   {"type":"state","id":"…","state":"waiting"|"connecting"|"connected"|"restarting","detail":"…"?}
 //!   {"type":"result","id":"…","credential":{…WebAuthn JSON credential…}}
 //!   {"type":"error","id":"…","name":"<DOMException name>","message":"…"}
+//!     (the id is empty when the message could not be parsed)
 //!
 //! One request runs at a time; the host exits when stdin closes.
 
@@ -60,7 +61,14 @@ async fn main() {
                     info!("stdin closed, shutting down");
                     break;
                 }
-                Some(v) => handle_message(v, &writer, &psl, &done_tx, &mut active).await,
+                Some(Ok(v)) => handle_message(v, &writer, &psl, &done_tx, &mut active).await,
+                Some(Err(e)) => {
+                    warn!(%e, "malformed message");
+                    writer.send(&json!({
+                        "type": "error", "id": "", "name": "EncodingError",
+                        "message": format!("invalid request: {e}"),
+                    }));
+                }
             },
             Some(finished) = done_rx.recv() => {
                 if active.as_ref().map(|a| a.id == finished).unwrap_or(false) {
