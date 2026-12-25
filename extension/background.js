@@ -187,6 +187,11 @@ async function startRequest(port, msg) {
     port.postMessage({ useNative: true });
     return;
   }
+  if (sender.tab && sender.tab.active === false) {
+    // A page the user is not looking at must not put a window on the screen.
+    port.postMessage({ useNative: true });
+    return;
+  }
   const cmd = msg.cmd === 'create' ? 'create' : 'get';
   const topOrigin = sender.tab && sender.tab.url ? originOf(sender.tab.url) : origin;
   let crossOrigin = false;
@@ -350,7 +355,8 @@ function finish(req, reply, opts = {}) {
     closeDialog(req);
   }
 
-  if (req.tabWindowId != null) {
+  // Without a dialog the page's window never lost the focus to us.
+  if (req.dialogRequested && req.tabWindowId != null) {
     browser.windows.update(req.tabWindowId, { focused: true }).catch(() => {});
   }
 }
