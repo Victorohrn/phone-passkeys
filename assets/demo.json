@@ -1,0 +1,15 @@
+{
+  "width": 800,
+  "height": 620,
+  "scale": 800,
+  "setup": "node assets/demo.mjs",
+  "steps": [
+    { "goto": "file://$TMP/setup.html", "eval": "document.documentElement.style.zoom = 1.5", "hold": 2 },
+    { "eval": "host.installed = true", "hold": 0 },
+    { "click": "#recheck", "hold": 2.4 },
+    { "eval": "host.bluetooth = true", "hold": 0 },
+    { "click": "#recheck", "hold": 2 },
+    { "goto": "file://$TMP/dialog.html", "eval": "request('create')", "hold": 2.4 },
+    { "eval": "request('get')", "hold": 2.4 }
+  ]
+}
